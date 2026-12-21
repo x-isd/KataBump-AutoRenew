@@ -27,7 +27,16 @@ from selenium.common.exceptions import TimeoutException, WebDriverException
 # ===================== 配置 =====================
 HEADLESS = os.getenv('HEADLESS', 'false').lower() == 'true'
 ACCOUNTS_ENV = os.getenv('ACCOUNTS', os.getenv('USERS_JSON', ''))
-PROXY_SERVER = os.getenv('HTTP_PROXY', '')
+PROXY_SERVER = os.getenv('KATABUMP_PROXY', '') or os.getenv('HTTP_PROXY', '')
+# 代理只给 Chrome 用（--proxy-server 显式传入）。必须把代理环境变量从
+# 本进程清掉：HTTP_PROXY=socks5://... 会被 requests/urllib 继承，
+# 而 requirements 里没有 PySocks，requests 会直接报
+# "Missing dependencies for SOCKS support"，uc 下载 chromedriver
+# 走 urllib 也会被 socks5 代理毒死，导致 driver 根本起不来。
+# TG 通知走直连即可（runner 直连 Telegram 一直正常）。
+for _k in ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy',
+           'ALL_PROXY', 'all_proxy'):
+    os.environ.pop(_k, None)
 TG_BOT_TOKEN = os.getenv('TG_BOT_TOKEN', os.getenv('BOT_TOKEN', ''))
 TG_CHAT_ID = os.getenv('TG_CHAT_ID', os.getenv('CHAT_ID', ''))
 
