@@ -36,7 +36,8 @@ jobs:
       HY2_SERVER: ${{ secrets.HY2_SERVER }}
       HY2_AUTH: ${{ secrets.HY2_AUTH }}
       HY2_SNI: ${{ secrets.HY2_SNI }}
-      HTTP_PROXY: ${{ secrets.HTTP_PROXY }}
+      # secret 仍叫 HTTP_PROXY，但注入时改名，避免 socks5 值毒死 requests/urllib
+      KATABUMP_PROXY: ${{ secrets.HTTP_PROXY }}
       SOCKS_PORT: ${{ secrets.SOCKS_PORT }}
 
     steps:
@@ -71,7 +72,7 @@ jobs:
         # Chrome 只会说 HTTP/SOCKS5，HY2 必须先经 hysteria 客户端转成本地 SOCKS5。
         # 已配 HTTP_PROXY 时直接用它、跳过 HY2；两者都没配则直连（旧行为）。
         # 配了 HY2 但连不通时让本步骤失败，绝不静默回退直连。
-        if: env.HTTP_PROXY == '' && (env.HY2_PROXY_URL != '' || env.HY2_SERVER != '')
+        if: env.KATABUMP_PROXY == '' && (env.HY2_PROXY_URL != '' || env.HY2_SERVER != '')
         run: |
           set -euo pipefail
           PORT="${SOCKS_PORT:-51080}"
@@ -125,7 +126,9 @@ jobs:
             if curl -fsS -x "socks5h://127.0.0.1:$PORT" --connect-timeout 5 \
                  https://api.ipify.org -o /tmp/egress_ip.txt 2>/dev/null; then
               echo "✅ HY2 代理 OK，出口 IP: $(cat /tmp/egress_ip.txt)"
-              echo "HTTP_PROXY=socks5://127.0.0.1:$PORT" >> "$GITHUB_ENV"
+              # 用自定义变量名，不要写 HTTP_PROXY：socks5 的 HTTP_PROXY
+              # 会毒死后续步骤里 requests/urllib/uc/git 的网络请求
+              echo "KATABUMP_PROXY=socks5://127.0.0.1:$PORT" >> "$GITHUB_ENV"
               exit 0
             fi
             sleep 2
