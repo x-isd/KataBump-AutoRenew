@@ -194,8 +194,9 @@ class KataBumpRenew:
             raise Exception("未找到密码输入框")
         sleep_ms(2000 + random.random() * 1000)
 
-        # Turnstile
-        self._handle_turnstile("Login")
+        # Turnstile（超时就别提交必挂的登录，直接进重试）
+        if not self._handle_turnstile("Login"):
+            raise Exception("Turnstile 验证超时")
 
         # 登录
         logger.info(f"📤 {self.masked} 提交登录...")
@@ -318,6 +319,11 @@ class KataBumpRenew:
                 last_error = str(e)[:80]
                 logger.error(f"❌ {self.masked} 第 {attempt+1} 次: {e}")
                 if self.driver:
+                    # 先截图留现场再关 driver（旧版关完才截，截图永远生成不了）
+                    try:
+                        self.screenshot_path = f"error-{self.user.split('@')[0]}.png"
+                        self.driver.save_screenshot(self.screenshot_path)
+                    except: pass
                     try: self.driver.quit()
                     except: pass
                     self.driver = None
@@ -370,6 +376,14 @@ def main():
         logger.error("❌ 未配置账号")
         send_tg("❌ KataBump 续期失败\n未配置账号")
         sys.exit(1)
+
+    if PROXY_SERVER:
+        # 只报 scheme://host:port，不打账密
+        from urllib.parse import urlparse
+        _p = urlparse(PROXY_SERVER if '://' in PROXY_SERVER else f'http://{PROXY_SERVER}')
+        logger.info(f"🔌 代理模式: {_p.scheme}://{_p.hostname}:{_p.port}")
+    else:
+        logger.info("🔌 代理模式: 直连（未配置代理）")
 
     logger.info(f"📋 共 {len(accounts)} 个账号")
     results = []

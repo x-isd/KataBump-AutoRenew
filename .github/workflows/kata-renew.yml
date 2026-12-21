@@ -29,6 +29,15 @@ jobs:
       ACCOUNTS: ${{ secrets.ACCOUNTS }}
       BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
       CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+      # 代理三选一接线（优先级：HTTP_PROXY 直连代理 > HY2 转本地 SOCKS5 > 直连）
+      # HY2_PROXY_URL: hysteria2://auth@host:port?sni=xxx（也兼容 hy2://）
+      # 旧版三件套 HY2_SERVER/HY2_AUTH/HY2_SNI 同样支持
+      HY2_PROXY_URL: ${{ secrets.HY2_PROXY_URL }}
+      HY2_SERVER: ${{ secrets.HY2_SERVER }}
+      HY2_AUTH: ${{ secrets.HY2_AUTH }}
+      HY2_SNI: ${{ secrets.HY2_SNI }}
+      HTTP_PROXY: ${{ secrets.HTTP_PROXY }}
+      SOCKS_PORT: ${{ secrets.SOCKS_PORT }}
 
     steps:
       - name: 📥 Checkout
@@ -57,6 +66,73 @@ jobs:
           : "${CHROME_VERSION:=136}"
           echo "Detected: $CHROME_VERSION"
           echo "CHROME_VERSION=$CHROME_VERSION" >> $GITHUB_ENV
+
+      - name: 🔌 Start proxy (HY2 → local SOCKS5)
+        # Chrome 只会说 HTTP/SOCKS5，HY2 必须先经 hysteria 客户端转成本地 SOCKS5。
+        # 已配 HTTP_PROXY 时直接用它、跳过 HY2；两者都没配则直连（旧行为）。
+        # 配了 HY2 但连不通时让本步骤失败，绝不静默回退直连。
+        if: env.HTTP_PROXY == '' && (env.HY2_PROXY_URL != '' || env.HY2_SERVER != '')
+        run: |
+          set -euo pipefail
+          PORT="${SOCKS_PORT:-51080}"
+          case "$PORT" in (*[!0-9]*|'') echo "❌ SOCKS_PORT 非法: $PORT"; exit 1;; esac
+          python3 - "$PORT" <<'PYEOF'
+          import json, os, sys
+          from urllib.parse import urlparse, parse_qs, unquote
+
+          port = sys.argv[1]
+          url = os.environ.get('HY2_PROXY_URL', '').strip()
+          if url:
+              p = urlparse(url)
+              if p.scheme not in ('hysteria2', 'hy2'):
+                  sys.exit(f"❌ HY2_PROXY_URL scheme 不支持: {p.scheme}")
+              auth = unquote(p.username or '')
+              if p.password:
+                  auth = f"{auth}:{unquote(p.password)}"
+              hostport = p.netloc.rsplit('@', 1)[-1]
+              if not hostport:
+                  sys.exit("❌ HY2_PROXY_URL 缺少 host:port")
+              q = {k: v[0] for k, v in parse_qs(p.query).items()}
+              server, sni = hostport, q.get('sni', '')
+              insecure = q.get('insecure', '') in ('1', 'true')
+              obfs, obfs_pw = q.get('obfs', ''), q.get('obfs-password', '')
+          else:
+              server = os.environ['HY2_SERVER'].strip()
+              auth = os.environ.get('HY2_AUTH', '')
+              sni = os.environ.get('HY2_SNI', '')
+              insecure, obfs, obfs_pw = True, '', ''
+
+          lines = [f"server: {json.dumps(server)}"]
+          if auth:
+              lines.append(f"auth: {json.dumps(auth)}")
+          lines.append("tls:")
+          if sni:
+              lines.append(f"  sni: {json.dumps(sni)}")
+          lines.append(f"  insecure: {'true' if insecure else 'false'}")
+          if obfs:
+              lines += ["obfs:", f"  type: {json.dumps(obfs)}",
+                        f"  {obfs}:", f"    password: {json.dumps(obfs_pw)}"]
+          lines += ["socks5:", f"  listen: 127.0.0.1:{port}"]
+          with open('/tmp/hy2.yaml', 'w') as f:
+              f.write("\n".join(lines) + "\n")
+          print(f"HY2 配置已生成（server 已打码，本地 SOCKS5 端口 {port}）")
+          PYEOF
+          curl -fsSL -o /tmp/hysteria \
+            https://github.com/apernet/hysteria/releases/latest/download/hysteria-linux-amd64
+          chmod +x /tmp/hysteria
+          nohup /tmp/hysteria client -c /tmp/hy2.yaml > /tmp/hy2.log 2>&1 &
+          for i in $(seq 1 15); do
+            if curl -fsS -x "socks5h://127.0.0.1:$PORT" --connect-timeout 5 \
+                 https://api.ipify.org -o /tmp/egress_ip.txt 2>/dev/null; then
+              echo "✅ HY2 代理 OK，出口 IP: $(cat /tmp/egress_ip.txt)"
+              echo "HTTP_PROXY=socks5://127.0.0.1:$PORT" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "❌ HY2 代理 30 秒内未连通，hysteria 日志尾部："
+          tail -20 /tmp/hy2.log || true
+          exit 1
 
       - name: 🖥️ Start Xvfb
         run: Xvfb :99 -ac &
