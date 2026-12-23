@@ -75,6 +75,8 @@ jobs:
         # 已配 HTTP_PROXY 时直接用它、跳过 HY2；两者都没配则直连（旧行为）。
         # 配了 HY2 但连不通时让本步骤失败，绝不静默回退直连。
         if: env.KATABUMP_PROXY == '' && (env.HY2_PROXY_URL != '' || env.HY2_PROXY_URL_2 != '' || env.HY2_SERVER != '')
+        env:
+          PROXY_ORDER: 'HY2_PROXY_URL HY2_PROXY_URL_2'
         run: |
           set -uo pipefail
           PORT="${SOCKS_PORT:-51080}"
@@ -101,7 +103,8 @@ jobs:
           /tmp/hysteria version || true
           # 依次试主节点、备用节点；每个节点重启 hysteria 重试 3 轮，
           # 扛 runner UDP 偶发不通/节点短暂抽风。任一通即用。
-          for NODE_VAR in HY2_PROXY_URL HY2_PROXY_URL_2; do
+          for NODE_VAR in ${PROXY_ORDER:-HY2_PROXY_URL HY2_PROXY_URL_2}; do
+            [ "$NODE_VAR" = "${USED_NODE:-}" ] && continue
             if [ -z "${!NODE_VAR:-}" ]; then
               # 旧三件套 HY2_SERVER/AUTH/SNI 走主节点这一轮
               [ "$NODE_VAR" = HY2_PROXY_URL ] && [ -n "${HY2_SERVER:-}" ] || continue
@@ -163,6 +166,7 @@ jobs:
                   # 用自定义变量名，不要写 HTTP_PROXY：socks5 的 HTTP_PROXY
                   # 会毒死后续步骤里 requests/urllib/uc/git 的网络请求
                   echo "KATABUMP_PROXY=socks5://127.0.0.1:$PORT" >> "$GITHUB_ENV"
+                  echo "USED_NODE=$NODE_VAR" >> "$GITHUB_ENV"
                   exit 0
                 fi
                 sleep 2
@@ -181,11 +185,137 @@ jobs:
         run: sleep $((RANDOM % 60))
 
       - name: 🚀 Run Renew
+        id: renew1
+        continue-on-error: true
         env:
           DISPLAY: ':99'
           HEADLESS: 'false'
           CHROME_VERSION: ${{ env.CHROME_VERSION }}
         run: python renew_katabump.py
+
+      - name: 🔌 Start proxy 备用节点 (Turnstile 失败后换出口)
+        # Chrome 只会说 HTTP/SOCKS5，HY2 必须先经 hysteria 客户端转成本地 SOCKS5。
+        # 已配 HTTP_PROXY 时直接用它、跳过 HY2；两者都没配则直连（旧行为）。
+        # 配了 HY2 但连不通时让本步骤失败，绝不静默回退直连。
+        if: steps.renew1.outcome == 'failure' && env.HY2_PROXY_URL_2 != ''
+        env:
+          PROXY_ORDER: 'HY2_PROXY_URL_2 HY2_PROXY_URL'
+        run: |
+          set -uo pipefail
+          PORT="${SOCKS_PORT:-51080}"
+          case "$PORT" in (*[!0-9]*|'') echo "❌ SOCKS_PORT 非法: $PORT"; exit 1;; esac
+          # 诊断：runner 的 UDP 出站是否通（HY2 是 QUIC/UDP，UDP 被挡则必挂）
+          python3 - <<'PYEOF'
+          import socket, struct
+          q = struct.pack('>HHHHHH', 0x1234, 0x0100, 1, 0, 0, 0)
+          for part in b'example\x03com'.split(b'\x03'):
+              q += bytes([len(part)]) + part
+          q += b'\x00\x00\x01\x00\x01'
+          s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+          s.settimeout(5)
+          try:
+              s.sendto(q, ('8.8.8.8', 53))
+              s.recvfrom(512)
+              print('🩺 UDP 出站诊断: 通（8.8.8.8:53 有回包）')
+          except Exception as e:
+              print(f'🩺 UDP 出站诊断: 不通（{e}）——runner UDP 被挡，HY2 必挂，须换 TCP 代理')
+          PYEOF
+          curl -fsSL -o /tmp/hysteria \
+            https://github.com/apernet/hysteria/releases/latest/download/hysteria-linux-amd64 || exit 1
+          chmod +x /tmp/hysteria
+          /tmp/hysteria version || true
+          # 依次试主节点、备用节点；每个节点重启 hysteria 重试 3 轮，
+          # 扛 runner UDP 偶发不通/节点短暂抽风。任一通即用。
+          for NODE_VAR in ${PROXY_ORDER:-HY2_PROXY_URL HY2_PROXY_URL_2}; do
+            [ "$NODE_VAR" = "${USED_NODE:-}" ] && continue
+            if [ -z "${!NODE_VAR:-}" ]; then
+              # 旧三件套 HY2_SERVER/AUTH/SNI 走主节点这一轮
+              [ "$NODE_VAR" = HY2_PROXY_URL ] && [ -n "${HY2_SERVER:-}" ] || continue
+            fi
+            for ATTEMPT in 1 2 3; do
+              echo "🔌 尝试 $NODE_VAR 第 $ATTEMPT 轮..."
+              python3 - "$PORT" "$NODE_VAR" <<'PYEOF'
+          import json, os, sys
+          from urllib.parse import urlparse, parse_qs, unquote
+
+          port, node_var = sys.argv[1], sys.argv[2]
+          url = os.environ.get(node_var, '').strip()
+          if url:
+              p = urlparse(url)
+              if p.scheme not in ('hysteria2', 'hy2'):
+                  sys.exit(f"❌ HY2_PROXY_URL scheme 不支持: {p.scheme}")
+              auth = unquote(p.username or '')
+              if p.password:
+                  auth = f"{auth}:{unquote(p.password)}"
+              hostport = p.netloc.rsplit('@', 1)[-1]
+              if not hostport:
+                  sys.exit("❌ HY2_PROXY_URL 缺少 host:port")
+              q = {k: v[0] for k, v in parse_qs(p.query).items()}
+              server, sni = hostport, q.get('sni', '')
+              # 节点多为自签证书（只有 CN、无 SAN，Go x509 直接拒）。
+              # 链接里的 pinSHA256 实测救不了（指纹对不上就回退链校验照样拒），
+              # 一律跳过证书校验；链接显式 insecure=0 且无 pin 时才严格校验。
+              pin = q.get('pinSHA256', '')
+              insecure = bool(pin) or q.get('insecure', q.get('allowInsecure', '')) not in ('0', 'false')
+              obfs, obfs_pw = q.get('obfs', ''), q.get('obfs-password', '')
+          else:
+              server = os.environ['HY2_SERVER'].strip()
+              auth = os.environ.get('HY2_AUTH', '')
+              sni = os.environ.get('HY2_SNI', '')
+              insecure, obfs, obfs_pw, pin = True, '', '', ''
+
+          lines = [f"server: {json.dumps(server)}"]
+          if auth:
+              lines.append(f"auth: {json.dumps(auth)}")
+          lines.append("tls:")
+          if sni:
+              lines.append(f"  sni: {json.dumps(sni)}")
+          lines.append(f"  insecure: {'true' if insecure else 'false'}")
+          if obfs:
+              lines += ["obfs:", f"  type: {json.dumps(obfs)}",
+                        f"  {obfs}:", f"    password: {json.dumps(obfs_pw)}"]
+          lines += ["socks5:", f"  listen: 127.0.0.1:{port}"]
+          with open('/tmp/hy2.yaml', 'w') as f:
+              f.write("\n".join(lines) + "\n")
+          print(f"HY2 配置已生成（server 已打码，本地 SOCKS5 端口 {port}）")
+          PYEOF
+              pkill -x hysteria 2>/dev/null || true
+              sleep 1
+              nohup /tmp/hysteria client -c /tmp/hy2.yaml > /tmp/hy2.log 2>&1 &
+              for i in $(seq 1 10); do
+                if curl -fsS -x "socks5h://127.0.0.1:$PORT" --connect-timeout 5 \
+                     https://api.ipify.org -o /tmp/egress_ip.txt 2>/dev/null; then
+                  echo "✅ HY2 代理 OK（$NODE_VAR 第 $ATTEMPT 轮），出口 IP: $(cat /tmp/egress_ip.txt)"
+                  # 用自定义变量名，不要写 HTTP_PROXY：socks5 的 HTTP_PROXY
+                  # 会毒死后续步骤里 requests/urllib/uc/git 的网络请求
+                  echo "KATABUMP_PROXY=socks5://127.0.0.1:$PORT" >> "$GITHUB_ENV"
+                  echo "USED_NODE=$NODE_VAR" >> "$GITHUB_ENV"
+                  exit 0
+                fi
+                sleep 2
+              done
+              echo "⚠️ $NODE_VAR 第 $ATTEMPT 轮未连通，hysteria 日志尾部："
+              tail -10 /tmp/hy2.log || true
+            done
+          done
+          echo "❌ 所有 HY2 节点多轮重试均未连通（节点挂了或 runner UDP 被挡）"
+          exit 1
+
+      - name: 🚀 Run Renew（备用出口重试）
+        id: renew2
+        if: steps.renew1.outcome == 'failure' && env.HY2_PROXY_URL_2 != ''
+        continue-on-error: true
+        env:
+          DISPLAY: ':99'
+          HEADLESS: 'false'
+          CHROME_VERSION: ${{ env.CHROME_VERSION }}
+        run: python renew_katabump.py
+
+      - name: ❌ 两出口均失败则报错
+        if: steps.renew1.outcome == 'failure' && steps.renew2.outcome != 'success'
+        run: |
+          echo "❌ 主/备出口续期均失败（Turnstile 过不了或登录失败）"
+          exit 1
 
       - name: 📸 Upload screenshots
         if: always()
