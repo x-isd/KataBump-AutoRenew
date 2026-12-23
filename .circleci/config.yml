@@ -5,6 +5,7 @@ version: 2.1
 # Env vars to set in CircleCI project settings:
 #   ACCOUNTS        accounts JSON (same as GitHub secret)
 #   TG_BOT_TOKEN / TG_CHAT_ID   optional, Telegram notify
+#   NOPTCHA_API_KEY optional NoptCHA key for Turnstile solving
 #   ENZONIC_SUB_URL optional sing-box subscription URL (preferred proxy)
 #   HY2_PROXY_URL   optional HY2 proxy (unset = direct)
 #   HY2_PROXY_URL_2 optional backup node
@@ -56,7 +57,8 @@ jobs:
               sleep 2
             done
             echo "Enzonic proxy unreachable, log tail:"; tail -20 /tmp/singbox.log || true
-            exit 1
+            echo "continue direct with solver"
+            exit 0
       - run:
           name: Start HY2 proxy (only if HY2_PROXY_URL set)
           command: |
@@ -93,7 +95,7 @@ jobs:
               done
               echo "node unreachable, log tail:"; tail -10 /tmp/hy2.log || true
             done
-            echo "all HY2 nodes unreachable"; exit 1
+            echo "all HY2 nodes unreachable, continue direct"; exit 0
       - run:
           name: Random delay
           command: sleep $((RANDOM % 60))
