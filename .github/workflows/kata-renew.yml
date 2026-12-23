@@ -97,9 +97,13 @@ jobs:
           except Exception as e:
               print(f'🩺 UDP 出站诊断: 不通（{e}）——runner UDP 被挡，HY2 必挂，须换 TCP 代理')
           PYEOF
-          curl -fsSL -o /tmp/hysteria \
-            https://github.com/apernet/hysteria/releases/latest/download/hysteria-linux-amd64 || exit 1
-          chmod +x /tmp/hysteria
+          # 备用节点步会再跑一遍本脚本：hysteria 还在运行时覆盖二进制会
+          # 报 curl (23) Failure writing output，已下载就跳过
+          if [ ! -x /tmp/hysteria ]; then
+            curl -fsSL -o /tmp/hysteria \
+              https://github.com/apernet/hysteria/releases/latest/download/hysteria-linux-amd64 || exit 1
+            chmod +x /tmp/hysteria
+          fi
           /tmp/hysteria version || true
           # 依次试主节点、备用节点；每个节点重启 hysteria 重试 3 轮，
           # 扛 runner UDP 偶发不通/节点短暂抽风。任一通即用。
@@ -197,6 +201,8 @@ jobs:
         # Chrome 只会说 HTTP/SOCKS5，HY2 必须先经 hysteria 客户端转成本地 SOCKS5。
         # 已配 HTTP_PROXY 时直接用它、跳过 HY2；两者都没配则直连（旧行为）。
         # 配了 HY2 但连不通时让本步骤失败，绝不静默回退直连。
+        id: proxy2
+        continue-on-error: true
         if: steps.renew1.outcome == 'failure' && env.HY2_PROXY_URL_2 != ''
         env:
           PROXY_ORDER: 'HY2_PROXY_URL_2 HY2_PROXY_URL'
@@ -220,9 +226,13 @@ jobs:
           except Exception as e:
               print(f'🩺 UDP 出站诊断: 不通（{e}）——runner UDP 被挡，HY2 必挂，须换 TCP 代理')
           PYEOF
-          curl -fsSL -o /tmp/hysteria \
-            https://github.com/apernet/hysteria/releases/latest/download/hysteria-linux-amd64 || exit 1
-          chmod +x /tmp/hysteria
+          # 备用节点步会再跑一遍本脚本：hysteria 还在运行时覆盖二进制会
+          # 报 curl (23) Failure writing output，已下载就跳过
+          if [ ! -x /tmp/hysteria ]; then
+            curl -fsSL -o /tmp/hysteria \
+              https://github.com/apernet/hysteria/releases/latest/download/hysteria-linux-amd64 || exit 1
+            chmod +x /tmp/hysteria
+          fi
           /tmp/hysteria version || true
           # 依次试主节点、备用节点；每个节点重启 hysteria 重试 3 轮，
           # 扛 runner UDP 偶发不通/节点短暂抽风。任一通即用。
@@ -303,7 +313,7 @@ jobs:
 
       - name: 🚀 Run Renew（备用出口重试）
         id: renew2
-        if: steps.renew1.outcome == 'failure' && env.HY2_PROXY_URL_2 != ''
+        if: steps.renew1.outcome == 'failure' && steps.proxy2.outcome == 'success'
         continue-on-error: true
         env:
           DISPLAY: ':99'
@@ -312,7 +322,7 @@ jobs:
         run: python renew_katabump.py
 
       - name: ❌ 两出口均失败则报错
-        if: steps.renew1.outcome == 'failure' && steps.renew2.outcome != 'success'
+        if: always() && steps.renew1.outcome == 'failure' && steps.renew2.outcome != 'success'
         run: |
           echo "❌ 主/备出口续期均失败（Turnstile 过不了或登录失败）"
           exit 1
