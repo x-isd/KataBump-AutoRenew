@@ -12,7 +12,7 @@ jobs:
   renew:
     machine:
       image: ubuntu-2204:current
-    resource_class: medium
+    resource_class: medium.gen2
     environment:
       DISPLAY: ':99'
       HEADLESS: 'false'
@@ -31,18 +31,19 @@ jobs:
       - run:
           name: 启动 HY2 代理（配了 HY2_PROXY_URL 才走）
           command: |
-            if [ -z "${HY2_PROXY_URL:-}" ]; then
+            if [ -z "$HY2_PROXY_URL" ]; then
               echo "未配 HY2_PROXY_URL，直连跑（测 CircleCI 出口）"
               exit 0
             fi
             PORT=51080
-            for NODE_VAR in HY2_PROXY_URL HY2_PROXY_URL_2; do
-              [ -n "${!NODE_VAR:-}" ] || continue
-              python3 - "$PORT" "$NODE_VAR" <<'PYEOF'
+            for NODE_URL in "$HY2_PROXY_URL" "$HY2_PROXY_URL_2"; do
+              [ -n "$NODE_URL" ] || continue
+              export NODE_URL
+              python3 - "$PORT" <<'PYEOF'
             import json, os, sys
             from urllib.parse import urlparse, parse_qs, unquote
-            port, node_var = sys.argv[1], sys.argv[2]
-            p = urlparse(os.environ[node_var].strip())
+            port = sys.argv[1]
+            p = urlparse(os.environ['NODE_URL'].strip())
             auth = unquote(p.username or '')
             if p.password:
                 auth = f"{auth}:{unquote(p.password)}"
