@@ -97,8 +97,8 @@ jobs:
           PYEOF
           curl -fsSL -o /tmp/hysteria \
             https://github.com/apernet/hysteria/releases/latest/download/hysteria-linux-amd64 || exit 1
-          /tmp/hysteria version || true
           chmod +x /tmp/hysteria
+          /tmp/hysteria version || true
           # 依次试主节点、备用节点；每个节点重启 hysteria 重试 3 轮，
           # 扛 runner UDP 偶发不通/节点短暂抽风。任一通即用。
           for NODE_VAR in HY2_PROXY_URL HY2_PROXY_URL_2; do
@@ -127,10 +127,10 @@ jobs:
               q = {k: v[0] for k, v in parse_qs(p.query).items()}
               server, sni = hostport, q.get('sni', '')
               # 节点多为自签证书（只有 CN、无 SAN，Go x509 直接拒）。
-              # 链接带 pinSHA256 就用指纹校验；否则默认跳过校验，
-              # 链接里显式 insecure=0 才严格校验。
+              # 链接里的 pinSHA256 实测救不了（指纹对不上就回退链校验照样拒），
+              # 一律跳过证书校验；链接显式 insecure=0 且无 pin 时才严格校验。
               pin = q.get('pinSHA256', '')
-              insecure = q.get('insecure', q.get('allowInsecure', '')) not in ('0', 'false')
+              insecure = bool(pin) or q.get('insecure', q.get('allowInsecure', '')) not in ('0', 'false')
               obfs, obfs_pw = q.get('obfs', ''), q.get('obfs-password', '')
           else:
               server = os.environ['HY2_SERVER'].strip()
@@ -144,9 +144,7 @@ jobs:
           lines.append("tls:")
           if sni:
               lines.append(f"  sni: {json.dumps(sni)}")
-          if pin:
-              lines.append(f"  pinSHA256: {json.dumps(pin)}")
-          lines.append(f"  insecure: {'true' if insecure and not pin else 'false'}")
+          lines.append(f"  insecure: {'true' if insecure else 'false'}")
           if obfs:
               lines += ["obfs:", f"  type: {json.dumps(obfs)}",
                         f"  {obfs}:", f"    password: {json.dumps(obfs_pw)}"]
