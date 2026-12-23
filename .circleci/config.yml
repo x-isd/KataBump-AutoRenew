@@ -76,6 +76,9 @@ jobs:
           destination: screenshots
 
 workflows:
+  push-renew:
+    jobs:
+      - renew
   daily-renew:
     jobs:
       - renew
