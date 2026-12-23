@@ -5,6 +5,7 @@ version: 2.1
 # Env vars to set in CircleCI project settings:
 #   ACCOUNTS        accounts JSON (same as GitHub secret)
 #   TG_BOT_TOKEN / TG_CHAT_ID   optional, Telegram notify
+#   ENZONIC_SUB_URL optional sing-box subscription URL (preferred proxy)
 #   HY2_PROXY_URL   optional HY2 proxy (unset = direct)
 #   HY2_PROXY_URL_2 optional backup node
 
@@ -30,8 +31,39 @@ jobs:
           command: Xvfb :99 -ac &
           background: true
       - run:
+          name: Start Enzonic proxy via sing-box (only if ENZONIC_SUB_URL set)
+          command: |
+            if [ -z "$ENZONIC_SUB_URL" ]; then
+              echo "ENZONIC_SUB_URL unset, skip"
+              exit 0
+            fi
+            PORT=51081
+            curl -fsSL "$ENZONIC_SUB_URL" -o /tmp/sub.json
+            echo "aW1wb3J0IGpzb24sIG9zLCBzeXMKCnNyYyA9IHN5cy5hcmd2WzFdIGlmIGxlbihzeXMuYXJndikgPiAxIGVsc2UgJy90bXAvc3ViLmpzb24nCnBvcnQgPSBpbnQoc3lzLmFyZ3ZbMl0pIGlmIGxlbihzeXMuYXJndikgPiAyIGVsc2UgNTEwODEKZCA9IGpzb24ubG9hZChvcGVuKHNyYykpCm91dGJvdW5kcyA9IGQuZ2V0KCdvdXRib3VuZHMnLCBbXSkKc2VsZWN0b3IgPSBuZXh0KChvWyd0YWcnXSBmb3IgbyBpbiBvdXRib3VuZHMgaWYgby5nZXQoJ3R5cGUnKSA9PSAndHJvamFuJyksIE5vbmUpCmlmIG5vdCBzZWxlY3RvcjoKICAgIHNlbGVjdG9yID0gbmV4dCgob1sndGFnJ10gZm9yIG8gaW4gb3V0Ym91bmRzIGlmIG8uZ2V0KCd0eXBlJykgPT0gJ3NlbGVjdG9yJyksIE5vbmUpCmlmIG5vdCBzZWxlY3RvcjoKICAgIHNlbGVjdG9yID0gbmV4dChvWyd0YWcnXSBmb3IgbyBpbiBvdXRib3VuZHMgaWYgby5nZXQoJ3R5cGUnKSBpbiAoJ3ZsZXNzJywgJ3Ryb2phbicsICdoeXN0ZXJpYTInKSkKY2ZnID0gewogICAgJ2xvZyc6IHsnbGV2ZWwnOiAnd2Fybid9LAogICAgJ2luYm91bmRzJzogW3sndHlwZSc6ICdzb2NrcycsICd0YWcnOiAnc29ja3MtaW4nLCAnbGlzdGVuJzogJzEyNy4wLjAuMScsICdsaXN0ZW5fcG9ydCc6IHBvcnR9XSwKICAgICdvdXRib3VuZHMnOiBvdXRib3VuZHMsCiAgICAncm91dGUnOiB7J2ZpbmFsJzogc2VsZWN0b3J9LAp9Cmpzb24uZHVtcChjZmcsIG9wZW4oJy90bXAvc2luZ2JveC5qc29uJywgJ3cnKSkKcHJpbnQoJ3NlbGVjdG9yOicsIHNlbGVjdG9yKQo=" | base64 -d > /tmp/merge_singbox.py
+            python3 /tmp/merge_singbox.py /tmp/sub.json "$PORT"
+            URL=$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest | grep browser_download_url | grep linux-amd64.tar.gz | head -1 | cut -d'"' -f4)
+            curl -fsSL "$URL" -o /tmp/sing-box.tar.gz
+            tar xzf /tmp/sing-box.tar.gz -C /tmp
+            SB=$(find /tmp -maxdepth 2 -name sing-box -type f | head -1)
+            "$SB" check -c /tmp/singbox.json
+            nohup "$SB" run -c /tmp/singbox.json > /tmp/singbox.log 2>&1 &
+            for i in $(seq 1 15); do
+              if curl -fsS -x "socks5h://127.0.0.1:$PORT" --connect-timeout 5 https://api.ipify.org -o /tmp/egress_ip.txt 2>/dev/null; then
+                echo "Enzonic proxy OK, egress IP: $(cat /tmp/egress_ip.txt)"
+                echo "export KATABUMP_PROXY=socks5://127.0.0.1:$PORT" >> "$BASH_ENV"
+                exit 0
+              fi
+              sleep 2
+            done
+            echo "Enzonic proxy unreachable, log tail:"; tail -20 /tmp/singbox.log || true
+            exit 1
+      - run:
           name: Start HY2 proxy (only if HY2_PROXY_URL set)
           command: |
+            if [ -n "$KATABUMP_PROXY" ]; then
+              echo "proxy already set by Enzonic step, skip HY2"
+              exit 0
+            fi
             if [ -z "$HY2_PROXY_URL" ]; then
               echo "HY2_PROXY_URL unset, direct run (test CircleCI egress)"
               exit 0
