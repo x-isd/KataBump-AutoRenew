@@ -1,4 +1,4 @@
-name: 🔄 KataBump Auto Renew
+name: KataBump Auto Renew (VLESS)
 
 on:
   workflow_dispatch:
@@ -6,345 +6,77 @@ on:
     - cron: "30 2 * * *"
 
 jobs:
-  pre-check:
-    runs-on: ubuntu-latest
-    outputs:
-      should_run: ${{ steps.check.outputs.should_run }}
-    steps:
-      - name: Daily run check
-        id: check
-        if: github.event_name != 'workflow_dispatch'
-        run: echo "should_run=true" >> $GITHUB_OUTPUT
-      - name: Always run for manual trigger
-        if: github.event_name == 'workflow_dispatch'
-        run: echo "should_run=true" >> $GITHUB_OUTPUT
-
   renew:
-    needs: pre-check
-    if: needs.pre-check.outputs.should_run != 'false'
     runs-on: ubuntu-22.04
     timeout-minutes: 30
-
     env:
       ACCOUNTS: ${{ secrets.ACCOUNTS }}
-      BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-      CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-      # 代理三选一接线（优先级：HTTP_PROXY 直连代理 > HY2 转本地 SOCKS5 > 直连）
-      # HY2_PROXY_URL: hysteria2://auth@host:port?sni=xxx（也兼容 hy2://）
-      # 旧版三件套 HY2_SERVER/HY2_AUTH/HY2_SNI 同样支持
-      HY2_PROXY_URL: ${{ secrets.HY2_PROXY_URL }}
-      # 可选备用节点：主节点连不通时自动切这个（不配则只用主节点重试）
-      HY2_PROXY_URL_2: ${{ secrets.HY2_PROXY_URL_2 }}
-      HY2_SERVER: ${{ secrets.HY2_SERVER }}
-      HY2_AUTH: ${{ secrets.HY2_AUTH }}
-      HY2_SNI: ${{ secrets.HY2_SNI }}
-      # secret 仍叫 HTTP_PROXY，但注入时改名，避免 socks5 值毒死 requests/urllib
-      KATABUMP_PROXY: ${{ secrets.HTTP_PROXY }}
-      SOCKS_PORT: ${{ secrets.SOCKS_PORT }}
-
+      TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+      TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+      VLESS_URL: ${{ secrets.VLESS_URL }}
+      NOPTCHA_API_KEY: ${{ secrets.NOPTCHA_API_KEY }}
+      HEADLESS: "false"
+      DISPLAY: ":99"
     steps:
-      - name: 📥 Checkout
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: 🐍 Setup Python
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: 📦 Install dependencies
+      - name: Install dependencies
         run: |
           pip install -r requirements.txt
           sudo apt-get update -qq
-          sudo apt-get install -y xvfb libnss3 libatk1.0-0 libatk-bridge2.0-0 \
-            libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 \
-            libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libasound2
+          sudo apt-get install -y -qq xvfb
 
-      - name: 🔍 Get Chrome version
-        id: get_version
-        run: |
-          CHROME_VERSION=$(chromium-browser --version 2>/dev/null | grep -oE '[0-9]+' | head -1)
-          if [ -z "$CHROME_VERSION" ]; then
-            CHROME_VERSION=$(google-chrome --version 2>/dev/null | grep -oE '[0-9]+' | head -1)
-          fi
-          : "${CHROME_VERSION:=136}"
-          echo "Detected: $CHROME_VERSION"
-          echo "CHROME_VERSION=$CHROME_VERSION" >> $GITHUB_ENV
+      - name: Start Xvfb
+        run: Xvfb :99 -ac &
+        shell: bash
 
-      - name: 🔌 Start proxy (HY2 → local SOCKS5)
-        # Chrome 只会说 HTTP/SOCKS5，HY2 必须先经 hysteria 客户端转成本地 SOCKS5。
-        # 已配 HTTP_PROXY 时直接用它、跳过 HY2；两者都没配则直连（旧行为）。
-        # 配了 HY2 但连不通时让本步骤失败，绝不静默回退直连。
-        if: env.KATABUMP_PROXY == '' && (env.HY2_PROXY_URL != '' || env.HY2_PROXY_URL_2 != '' || env.HY2_SERVER != '')
-        env:
-          PROXY_ORDER: 'HY2_PROXY_URL HY2_PROXY_URL_2'
+      - name: Start VLESS proxy via sing-box
         run: |
-          set -uo pipefail
-          PORT="${SOCKS_PORT:-51080}"
-          case "$PORT" in (*[!0-9]*|'') echo "❌ SOCKS_PORT 非法: $PORT"; exit 1;; esac
-          # 诊断：runner 的 UDP 出站是否通（HY2 是 QUIC/UDP，UDP 被挡则必挂）
-          python3 - <<'PYEOF'
-          import socket, struct
-          q = struct.pack('>HHHHHH', 0x1234, 0x0100, 1, 0, 0, 0)
-          for part in b'example\x03com'.split(b'\x03'):
-              q += bytes([len(part)]) + part
-          q += b'\x00\x00\x01\x00\x01'
-          s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-          s.settimeout(5)
-          try:
-              s.sendto(q, ('8.8.8.8', 53))
-              s.recvfrom(512)
-              print('🩺 UDP 出站诊断: 通（8.8.8.8:53 有回包）')
-          except Exception as e:
-              print(f'🩺 UDP 出站诊断: 不通（{e}）——runner UDP 被挡，HY2 必挂，须换 TCP 代理')
-          PYEOF
-          # 备用节点步会再跑一遍本脚本：hysteria 还在运行时覆盖二进制会
-          # 报 curl (23) Failure writing output，已下载就跳过
-          if [ ! -x /tmp/hysteria ]; then
-            curl -fsSL -o /tmp/hysteria \
-              https://github.com/apernet/hysteria/releases/latest/download/hysteria-linux-amd64 || exit 1
-            chmod +x /tmp/hysteria
+          if [ -z "$VLESS_URL" ]; then
+            echo "VLESS_URL secret not set"
+            exit 1
           fi
-          /tmp/hysteria version || true
-          # 依次试主节点、备用节点；每个节点重启 hysteria 重试 3 轮，
-          # 扛 runner UDP 偶发不通/节点短暂抽风。任一通即用。
-          for NODE_VAR in ${PROXY_ORDER:-HY2_PROXY_URL HY2_PROXY_URL_2}; do
-            [ "$NODE_VAR" = "${USED_NODE:-}" ] && continue
-            if [ -z "${!NODE_VAR:-}" ]; then
-              # 旧三件套 HY2_SERVER/AUTH/SNI 走主节点这一轮
-              [ "$NODE_VAR" = HY2_PROXY_URL ] && [ -n "${HY2_SERVER:-}" ] || continue
+          PORT=51081
+          echo "aW1wb3J0IGpzb24sIG9zLCBzeXMKZnJvbSB1cmxsaWIucGFyc2UgaW1wb3J0IHVybHBhcnNlLCBwYXJzZV9xcywgdW5xdW90ZQoKdXJsID0gb3MuZW52aXJvblsnVkxFU1NfVVJMJ10uc3RyaXAoKQpwb3J0ID0gaW50KHN5cy5hcmd2WzFdKSBpZiBsZW4oc3lzLmFyZ3YpID4gMSBlbHNlIDUxMDgxCnAgPSB1cmxwYXJzZSh1cmwpCnEgPSB7azogdlswXSBmb3IgaywgdiBpbiBwYXJzZV9xcyhwLnF1ZXJ5KS5pdGVtcygpfQpvdXQgPSB7CiAgICAndHlwZSc6ICd2bGVzcycsCiAgICAndGFnJzogJ3ZsZXNzLW91dCcsCiAgICAnc2VydmVyJzogcC5ob3N0bmFtZSwKICAgICdzZXJ2ZXJfcG9ydCc6IHAucG9ydCBvciA0NDMsCiAgICAndXVpZCc6IHVucXVvdGUocC51c2VybmFtZSBvciAnJyksCn0KaWYgcS5nZXQoJ2Zsb3cnKToKICAgIG91dFsnZmxvdyddID0gcVsnZmxvdyddCm5ldCA9IHEuZ2V0KCd0eXBlJywgJ3RjcCcpCmlmIG5ldCA9PSAnd3MnOgogICAgb3V0Wyd0cmFuc3BvcnQnXSA9IHsndHlwZSc6ICd3cycsICdwYXRoJzogcS5nZXQoJ3BhdGgnLCAnLycpLAogICAgICAgICAgICAgICAgICAgICAgICAnaGVhZGVycyc6IHsnSG9zdCc6IHEuZ2V0KCdob3N0JywgcC5ob3N0bmFtZSl9fQplbGlmIG5ldCA9PSAnZ3JwYyc6CiAgICBvdXRbJ3RyYW5zcG9ydCddID0geyd0eXBlJzogJ2dycGMnLCAnc2VydmljZV9uYW1lJzogcS5nZXQoJ3NlcnZpY2VOYW1lJywgJycpfQpzZWMgPSBxLmdldCgnc2VjdXJpdHknLCAnbm9uZScpCmlmIHNlYyBpbiAoJ3RscycsICdyZWFsaXR5Jyk6CiAgICB0bHMgPSB7J2VuYWJsZWQnOiBUcnVlLCAnc2VydmVyX25hbWUnOiBxLmdldCgnc25pJywgcC5ob3N0bmFtZSl9CiAgICBpZiBxLmdldCgnZnAnKToKICAgICAgICB0bHNbJ3V0bHMnXSA9IHsnZW5hYmxlZCc6IFRydWUsICdmaW5nZXJwcmludCc6IHFbJ2ZwJ119CiAgICBpZiBzZWMgPT0gJ3JlYWxpdHknOgogICAgICAgIHRsc1sncmVhbGl0eSddID0geydlbmFibGVkJzogVHJ1ZSwgJ3B1YmxpY19rZXknOiBxLmdldCgncGJrJywgJycpLAogICAgICAgICAgICAgICAgICAgICAgICAgICdzaG9ydF9pZCc6IHEuZ2V0KCdzaWQnLCAnJyl9CiAgICBpZiBxLmdldCgnYWxwbicpOgogICAgICAgIHRsc1snYWxwbiddID0gcVsnYWxwbiddLnNwbGl0KCcsJykKICAgIG91dFsndGxzJ10gPSB0bHMKY2ZnID0gewogICAgJ2xvZyc6IHsnbGV2ZWwnOiAnd2Fybid9LAogICAgJ2luYm91bmRzJzogW3sndHlwZSc6ICdzb2NrcycsICd0YWcnOiAnc29ja3MtaW4nLCAnbGlzdGVuJzogJzEyNy4wLjAuMScsICdsaXN0ZW5fcG9ydCc6IHBvcnR9XSwKICAgICdvdXRib3VuZHMnOiBbb3V0XSwKICAgICdyb3V0ZSc6IHsnZmluYWwnOiAndmxlc3Mtb3V0J30sCn0KanNvbi5kdW1wKGNmZywgb3BlbignL3RtcC9zaW5nYm94Lmpzb24nLCAndycpKQpwcmludCgndmxlc3Mgb3V0Ym91bmQgcmVhZHk6JywgcC5ob3N0bmFtZSwgcC5wb3J0LCBzZWMsIG5ldCkK" | base64 -d > /tmp/parse_vless.py
+          python3 /tmp/parse_vless.py "$PORT"
+          URL=$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest | grep browser_download_url | grep linux-amd64.tar.gz | head -1 | cut -d'"' -f4)
+          curl -fsSL "$URL" -o /tmp/sing-box.tar.gz
+          tar xzf /tmp/sing-box.tar.gz -C /tmp
+          SB=$(find /tmp -maxdepth 2 -name sing-box -type f | head -1)
+          "$SB" check -c /tmp/singbox.json
+          nohup "$SB" run -c /tmp/singbox.json > /tmp/singbox.log 2>&1 &
+          for i in $(seq 1 15); do
+            if curl -fsS -x "socks5h://127.0.0.1:$PORT" --connect-timeout 5 https://api.ipify.org -o /tmp/egress_ip.txt 2>/dev/null; then
+              echo "VLESS proxy OK, egress IP: $(cat /tmp/egress_ip.txt)"
+              echo "KATABUMP_PROXY=socks5://127.0.0.1:$PORT" >> "$GITHUB_ENV"
+              exit 0
             fi
-            for ATTEMPT in 1 2 3; do
-              echo "🔌 尝试 $NODE_VAR 第 $ATTEMPT 轮..."
-              python3 - "$PORT" "$NODE_VAR" <<'PYEOF'
-          import json, os, sys
-          from urllib.parse import urlparse, parse_qs, unquote
-
-          port, node_var = sys.argv[1], sys.argv[2]
-          url = os.environ.get(node_var, '').strip()
-          if url:
-              p = urlparse(url)
-              if p.scheme not in ('hysteria2', 'hy2'):
-                  sys.exit(f"❌ HY2_PROXY_URL scheme 不支持: {p.scheme}")
-              auth = unquote(p.username or '')
-              if p.password:
-                  auth = f"{auth}:{unquote(p.password)}"
-              hostport = p.netloc.rsplit('@', 1)[-1]
-              if not hostport:
-                  sys.exit("❌ HY2_PROXY_URL 缺少 host:port")
-              q = {k: v[0] for k, v in parse_qs(p.query).items()}
-              server, sni = hostport, q.get('sni', '')
-              # 节点多为自签证书（只有 CN、无 SAN，Go x509 直接拒）。
-              # 链接里的 pinSHA256 实测救不了（指纹对不上就回退链校验照样拒），
-              # 一律跳过证书校验；链接显式 insecure=0 且无 pin 时才严格校验。
-              pin = q.get('pinSHA256', '')
-              insecure = bool(pin) or q.get('insecure', q.get('allowInsecure', '')) not in ('0', 'false')
-              obfs, obfs_pw = q.get('obfs', ''), q.get('obfs-password', '')
-          else:
-              server = os.environ['HY2_SERVER'].strip()
-              auth = os.environ.get('HY2_AUTH', '')
-              sni = os.environ.get('HY2_SNI', '')
-              insecure, obfs, obfs_pw, pin = True, '', '', ''
-
-          lines = [f"server: {json.dumps(server)}"]
-          if auth:
-              lines.append(f"auth: {json.dumps(auth)}")
-          lines.append("tls:")
-          if sni:
-              lines.append(f"  sni: {json.dumps(sni)}")
-          lines.append(f"  insecure: {'true' if insecure else 'false'}")
-          if obfs:
-              lines += ["obfs:", f"  type: {json.dumps(obfs)}",
-                        f"  {obfs}:", f"    password: {json.dumps(obfs_pw)}"]
-          lines += ["socks5:", f"  listen: 127.0.0.1:{port}"]
-          with open('/tmp/hy2.yaml', 'w') as f:
-              f.write("\n".join(lines) + "\n")
-          print(f"HY2 配置已生成（server 已打码，本地 SOCKS5 端口 {port}）")
-          PYEOF
-              pkill -x hysteria 2>/dev/null || true
-              sleep 1
-              nohup /tmp/hysteria client -c /tmp/hy2.yaml > /tmp/hy2.log 2>&1 &
-              for i in $(seq 1 10); do
-                if curl -fsS -x "socks5h://127.0.0.1:$PORT" --connect-timeout 5 \
-                     https://api.ipify.org -o /tmp/egress_ip.txt 2>/dev/null; then
-                  echo "✅ HY2 代理 OK（$NODE_VAR 第 $ATTEMPT 轮），出口 IP: $(cat /tmp/egress_ip.txt)"
-                  # 用自定义变量名，不要写 HTTP_PROXY：socks5 的 HTTP_PROXY
-                  # 会毒死后续步骤里 requests/urllib/uc/git 的网络请求
-                  echo "KATABUMP_PROXY=socks5://127.0.0.1:$PORT" >> "$GITHUB_ENV"
-                  echo "USED_NODE=$NODE_VAR" >> "$GITHUB_ENV"
-                  exit 0
-                fi
-                sleep 2
-              done
-              echo "⚠️ $NODE_VAR 第 $ATTEMPT 轮未连通，hysteria 日志尾部："
-              tail -10 /tmp/hy2.log || true
-            done
+            sleep 2
           done
-          echo "❌ 所有 HY2 节点多轮重试均未连通（节点挂了或 runner UDP 被挡）"
+          echo "VLESS proxy unreachable, log tail:"; tail -20 /tmp/singbox.log || true
           exit 1
 
-      - name: 🖥️ Start Xvfb
-        run: Xvfb :99 -ac &
-
-      - name: ⏳ Random delay
+      - name: Random delay
         run: sleep $((RANDOM % 60))
 
-      - name: 🚀 Run Renew
-        id: renew1
-        continue-on-error: true
-        env:
-          DISPLAY: ':99'
-          HEADLESS: 'false'
-          CHROME_VERSION: ${{ env.CHROME_VERSION }}
-        run: python renew_katabump.py
-
-      - name: 🔌 Start proxy 备用节点 (Turnstile 失败后换出口)
-        # Chrome 只会说 HTTP/SOCKS5，HY2 必须先经 hysteria 客户端转成本地 SOCKS5。
-        # 已配 HTTP_PROXY 时直接用它、跳过 HY2；两者都没配则直连（旧行为）。
-        # 配了 HY2 但连不通时让本步骤失败，绝不静默回退直连。
-        id: proxy2
-        continue-on-error: true
-        if: steps.renew1.outcome == 'failure' && env.HY2_PROXY_URL_2 != ''
-        env:
-          PROXY_ORDER: 'HY2_PROXY_URL_2 HY2_PROXY_URL'
+      - name: Run Renew
         run: |
-          set -uo pipefail
-          PORT="${SOCKS_PORT:-51080}"
-          case "$PORT" in (*[!0-9]*|'') echo "❌ SOCKS_PORT 非法: $PORT"; exit 1;; esac
-          # 诊断：runner 的 UDP 出站是否通（HY2 是 QUIC/UDP，UDP 被挡则必挂）
-          python3 - <<'PYEOF'
-          import socket, struct
-          q = struct.pack('>HHHHHH', 0x1234, 0x0100, 1, 0, 0, 0)
-          for part in b'example\x03com'.split(b'\x03'):
-              q += bytes([len(part)]) + part
-          q += b'\x00\x00\x01\x00\x01'
-          s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-          s.settimeout(5)
-          try:
-              s.sendto(q, ('8.8.8.8', 53))
-              s.recvfrom(512)
-              print('🩺 UDP 出站诊断: 通（8.8.8.8:53 有回包）')
-          except Exception as e:
-              print(f'🩺 UDP 出站诊断: 不通（{e}）——runner UDP 被挡，HY2 必挂，须换 TCP 代理')
-          PYEOF
-          # 备用节点步会再跑一遍本脚本：hysteria 还在运行时覆盖二进制会
-          # 报 curl (23) Failure writing output，已下载就跳过
-          if [ ! -x /tmp/hysteria ]; then
-            curl -fsSL -o /tmp/hysteria \
-              https://github.com/apernet/hysteria/releases/latest/download/hysteria-linux-amd64 || exit 1
-            chmod +x /tmp/hysteria
-          fi
-          /tmp/hysteria version || true
-          # 依次试主节点、备用节点；每个节点重启 hysteria 重试 3 轮，
-          # 扛 runner UDP 偶发不通/节点短暂抽风。任一通即用。
-          for NODE_VAR in ${PROXY_ORDER:-HY2_PROXY_URL HY2_PROXY_URL_2}; do
-            [ "$NODE_VAR" = "${USED_NODE:-}" ] && continue
-            if [ -z "${!NODE_VAR:-}" ]; then
-              # 旧三件套 HY2_SERVER/AUTH/SNI 走主节点这一轮
-              [ "$NODE_VAR" = HY2_PROXY_URL ] && [ -n "${HY2_SERVER:-}" ] || continue
-            fi
-            for ATTEMPT in 1 2 3; do
-              echo "🔌 尝试 $NODE_VAR 第 $ATTEMPT 轮..."
-              python3 - "$PORT" "$NODE_VAR" <<'PYEOF'
-          import json, os, sys
-          from urllib.parse import urlparse, parse_qs, unquote
+          CHROME_VERSION=$(google-chrome --version 2>/dev/null | grep -oE '[0-9]+' | head -1)
+          export CHROME_VERSION
+          echo "Chrome major: $CHROME_VERSION"
+          export TMPDIR="$(mktemp -d)"
+          python3 renew_katabump.py
 
-          port, node_var = sys.argv[1], sys.argv[2]
-          url = os.environ.get(node_var, '').strip()
-          if url:
-              p = urlparse(url)
-              if p.scheme not in ('hysteria2', 'hy2'):
-                  sys.exit(f"❌ HY2_PROXY_URL scheme 不支持: {p.scheme}")
-              auth = unquote(p.username or '')
-              if p.password:
-                  auth = f"{auth}:{unquote(p.password)}"
-              hostport = p.netloc.rsplit('@', 1)[-1]
-              if not hostport:
-                  sys.exit("❌ HY2_PROXY_URL 缺少 host:port")
-              q = {k: v[0] for k, v in parse_qs(p.query).items()}
-              server, sni = hostport, q.get('sni', '')
-              # 节点多为自签证书（只有 CN、无 SAN，Go x509 直接拒）。
-              # 链接里的 pinSHA256 实测救不了（指纹对不上就回退链校验照样拒），
-              # 一律跳过证书校验；链接显式 insecure=0 且无 pin 时才严格校验。
-              pin = q.get('pinSHA256', '')
-              insecure = bool(pin) or q.get('insecure', q.get('allowInsecure', '')) not in ('0', 'false')
-              obfs, obfs_pw = q.get('obfs', ''), q.get('obfs-password', '')
-          else:
-              server = os.environ['HY2_SERVER'].strip()
-              auth = os.environ.get('HY2_AUTH', '')
-              sni = os.environ.get('HY2_SNI', '')
-              insecure, obfs, obfs_pw, pin = True, '', '', ''
-
-          lines = [f"server: {json.dumps(server)}"]
-          if auth:
-              lines.append(f"auth: {json.dumps(auth)}")
-          lines.append("tls:")
-          if sni:
-              lines.append(f"  sni: {json.dumps(sni)}")
-          lines.append(f"  insecure: {'true' if insecure else 'false'}")
-          if obfs:
-              lines += ["obfs:", f"  type: {json.dumps(obfs)}",
-                        f"  {obfs}:", f"    password: {json.dumps(obfs_pw)}"]
-          lines += ["socks5:", f"  listen: 127.0.0.1:{port}"]
-          with open('/tmp/hy2.yaml', 'w') as f:
-              f.write("\n".join(lines) + "\n")
-          print(f"HY2 配置已生成（server 已打码，本地 SOCKS5 端口 {port}）")
-          PYEOF
-              pkill -x hysteria 2>/dev/null || true
-              sleep 1
-              nohup /tmp/hysteria client -c /tmp/hy2.yaml > /tmp/hy2.log 2>&1 &
-              for i in $(seq 1 10); do
-                if curl -fsS -x "socks5h://127.0.0.1:$PORT" --connect-timeout 5 \
-                     https://api.ipify.org -o /tmp/egress_ip.txt 2>/dev/null; then
-                  echo "✅ HY2 代理 OK（$NODE_VAR 第 $ATTEMPT 轮），出口 IP: $(cat /tmp/egress_ip.txt)"
-                  # 用自定义变量名，不要写 HTTP_PROXY：socks5 的 HTTP_PROXY
-                  # 会毒死后续步骤里 requests/urllib/uc/git 的网络请求
-                  echo "KATABUMP_PROXY=socks5://127.0.0.1:$PORT" >> "$GITHUB_ENV"
-                  echo "USED_NODE=$NODE_VAR" >> "$GITHUB_ENV"
-                  exit 0
-                fi
-                sleep 2
-              done
-              echo "⚠️ $NODE_VAR 第 $ATTEMPT 轮未连通，hysteria 日志尾部："
-              tail -10 /tmp/hy2.log || true
-            done
-          done
-          echo "❌ 所有 HY2 节点多轮重试均未连通（节点挂了或 runner UDP 被挡）"
-          exit 1
-
-      - name: 🚀 Run Renew（备用出口重试）
-        id: renew2
-        if: steps.renew1.outcome == 'failure' && steps.proxy2.outcome == 'success'
-        continue-on-error: true
-        env:
-          DISPLAY: ':99'
-          HEADLESS: 'false'
-          CHROME_VERSION: ${{ env.CHROME_VERSION }}
-        run: python renew_katabump.py
-
-      - name: ❌ 两出口均失败则报错
-        if: always() && steps.renew1.outcome == 'failure' && steps.renew2.outcome != 'success'
-        run: |
-          echo "❌ 主/备出口续期均失败（Turnstile 过不了或登录失败）"
-          exit 1
-
-      - name: 📸 Upload screenshots
+      - name: Upload screenshots
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: katabump-screenshots
-          path: "error-*.png"
-          retention-days: 7
-          if-no-files-found: warn
-
-      - name: ⏱️ Commit time.txt
-        if: always()
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          echo "$(date +'%Y-%m-%d %H:%M:%S')" > time.txt
-          git add time.txt 2>/dev/null || true
-          git diff --cached --quiet || {
-            git commit -m "⏱️ $(date +'%Y-%m-%d %H:%M:%S')"
-            git pull --rebase origin main
-            git push origin HEAD:main
-          }
+          name: screenshots
+          path: "*.png"
+          if-no-files-found: ignore
