@@ -28,7 +28,7 @@ from selenium.common.exceptions import TimeoutException, WebDriverException
 # ===================== 配置 =====================
 HEADLESS = os.getenv('HEADLESS', 'false').lower() == 'true'
 ACCOUNTS_ENV = os.getenv('ACCOUNTS', os.getenv('USERS_JSON', ''))
-PROXY_SERVER = os.getenv('HTTP_PROXY', '')
+PROXY_SERVER = os.getenv('KATABUMP_PROXY', '') or os.getenv('HTTP_PROXY', '')
 TG_BOT_TOKEN = os.getenv('TG_BOT_TOKEN', os.getenv('BOT_TOKEN', ''))
 TG_CHAT_ID = os.getenv('TG_CHAT_ID', os.getenv('CHAT_ID', ''))
 
