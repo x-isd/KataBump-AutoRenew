@@ -39,31 +39,8 @@ jobs:
             for NODE_URL in "$HY2_PROXY_URL" "$HY2_PROXY_URL_2"; do
               [ -n "$NODE_URL" ] || continue
               export NODE_URL
-              python3 - "$PORT" <<'PYEOF'
-            import json, os, sys
-            from urllib.parse import urlparse, parse_qs, unquote
-            port = sys.argv[1]
-            p = urlparse(os.environ['NODE_URL'].strip())
-            auth = unquote(p.username or '')
-            if p.password:
-                auth = f"{auth}:{unquote(p.password)}"
-            server = p.netloc.rsplit('@', 1)[-1]
-            q = {k: v[0] for k, v in parse_qs(p.query).items()}
-            lines = [f"server: {json.dumps(server)}"]
-            if auth:
-                lines.append(f"auth: {json.dumps(auth)}")
-            lines.append("tls:")
-            if q.get('sni'):
-                lines.append(f"  sni: {json.dumps(q['sni'])}")
-            # CN-only self-signed node cert: always skip verify
-            lines.append("  insecure: true")
-            if q.get('obfs'):
-                lines += ["obfs:", f"  type: {json.dumps(q['obfs'])}",
-                          f"  {q['obfs']}:",
-                          f"    password: {json.dumps(q.get('obfs-password',''))}"]
-            lines += ["socks5:", f"  listen: 127.0.0.1:{port}"]
-            open('/tmp/hy2.yaml', 'w').write("\n".join(lines) + "\n")
-            PYEOF
+              echo "aW1wb3J0IGpzb24sIG9zLCBzeXMKZnJvbSB1cmxsaWIucGFyc2UgaW1wb3J0IHVybHBhcnNlLCBwYXJzZV9xcywgdW5xdW90ZQpwb3J0ID0gc3lzLmFyZ3ZbMV0KcCA9IHVybHBhcnNlKG9zLmVudmlyb25bJ05PREVfVVJMJ10uc3RyaXAoKSkKYXV0aCA9IHVucXVvdGUocC51c2VybmFtZSBvciAnJykKaWYgcC5wYXNzd29yZDoKICAgIGF1dGggPSBmInthdXRofTp7dW5xdW90ZShwLnBhc3N3b3JkKX0iCnNlcnZlciA9IHAubmV0bG9jLnJzcGxpdCgnQCcsIDEpWy0xXQpxID0ge2s6IHZbMF0gZm9yIGssIHYgaW4gcGFyc2VfcXMocC5xdWVyeSkuaXRlbXMoKX0KbGluZXMgPSBbZiJzZXJ2ZXI6IHtqc29uLmR1bXBzKHNlcnZlcil9Il0KaWYgYXV0aDoKICAgIGxpbmVzLmFwcGVuZChmImF1dGg6IHtqc29uLmR1bXBzKGF1dGgpfSIpCmxpbmVzLmFwcGVuZCgidGxzOiIpCmlmIHEuZ2V0KCdzbmknKToKICAgIGxpbmVzLmFwcGVuZChmIiAgc25pOiB7anNvbi5kdW1wcyhxWydzbmknXSl9IikKIyBDTi1vbmx5IHNlbGYtc2lnbmVkIG5vZGUgY2VydDogYWx3YXlzIHNraXAgdmVyaWZ5CmxpbmVzLmFwcGVuZCgiICBpbnNlY3VyZTogdHJ1ZSIpCmlmIHEuZ2V0KCdvYmZzJyk6CiAgICBsaW5lcyArPSBbIm9iZnM6IiwgZiIgIHR5cGU6IHtqc29uLmR1bXBzKHFbJ29iZnMnXSl9IiwKICAgICAgICAgICAgICBmIiAge3FbJ29iZnMnXX06IiwKICAgICAgICAgICAgICBmIiAgICBwYXNzd29yZDoge2pzb24uZHVtcHMocS5nZXQoJ29iZnMtcGFzc3dvcmQnLCcnKSl9Il0KbGluZXMgKz0gWyJzb2NrczU6IiwgZiIgIGxpc3RlbjogMTI3LjAuMC4xOntwb3J0fSJdCm9wZW4oJy90bXAvaHkyLnlhbWwnLCAndycpLndyaXRlKCJcbiIuam9pbihsaW5lcykgKyAiXG4iKQo=" | base64 -d > /tmp/parse_hy2.py
+              python3 /tmp/parse_hy2.py "$PORT"
               if [ ! -x /tmp/hysteria ]; then
                 curl -fsSL -o /tmp/hysteria \
                   https://github.com/apernet/hysteria/releases/latest/download/hysteria-linux-amd64
