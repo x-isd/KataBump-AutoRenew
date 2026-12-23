@@ -1,0 +1,110 @@
+version: 2.1
+
+# KataBump 续期搬到 CircleCI 跑：runner 出口 IP 段与 GitHub 不同，
+# 先直连试 Turnstile；不行再在项目环境变量里配 HY2_PROXY_URL 走代理。
+# 需要在 CircleCI 项目设置里填的环境变量：
+#   ACCOUNTS        三账号 JSON（同 GitHub secret）
+#   TG_BOT_TOKEN / TG_CHAT_ID   可选，TG 通知
+#   HY2_PROXY_URL   可选，配了才走 HY2 代理（不配 = 直连）
+#   HY2_PROXY_URL_2 可选，备用节点，续期失败自动换出口重试
+
+jobs:
+  renew:
+    machine:
+      image: ubuntu-2204:current
+    resource_class: medium
+    environment:
+      DISPLAY: ':99'
+      HEADLESS: 'false'
+    steps:
+      - checkout
+      - run:
+          name: 安装依赖（Python 包 + Xvfb，Chrome 机器镜像自带）
+          command: |
+            python3 -m pip install --user -r requirements.txt
+            google-chrome --version || chromium-browser --version || true
+            which Xvfb || sudo apt-get update -qq && sudo apt-get install -y -qq xvfb
+      - run:
+          name: 启动 Xvfb
+          command: Xvfb :99 -ac &
+          background: true
+      - run:
+          name: 启动 HY2 代理（配了 HY2_PROXY_URL 才走）
+          command: |
+            if [ -z "${HY2_PROXY_URL:-}" ]; then
+              echo "未配 HY2_PROXY_URL，直连跑（测 CircleCI 出口）"
+              exit 0
+            fi
+            PORT=51080
+            for NODE_VAR in HY2_PROXY_URL HY2_PROXY_URL_2; do
+              [ -n "${!NODE_VAR:-}" ] || continue
+              python3 - "$PORT" "$NODE_VAR" <<'PYEOF'
+            import json, os, sys
+            from urllib.parse import urlparse, parse_qs, unquote
+            port, node_var = sys.argv[1], sys.argv[2]
+            p = urlparse(os.environ[node_var].strip())
+            auth = unquote(p.username or '')
+            if p.password:
+                auth = f"{auth}:{unquote(p.password)}"
+            server = p.netloc.rsplit('@', 1)[-1]
+            q = {k: v[0] for k, v in parse_qs(p.query).items()}
+            lines = [f"server: {json.dumps(server)}"]
+            if auth:
+                lines.append(f"auth: {json.dumps(auth)}")
+            lines.append("tls:")
+            if q.get('sni'):
+                lines.append(f"  sni: {json.dumps(q['sni'])}")
+            # 节点自签 CN-only 证书，一律跳过校验（pinSHA256 救不了）
+            lines.append("  insecure: true")
+            if q.get('obfs'):
+                lines += ["obfs:", f"  type: {json.dumps(q['obfs'])}",
+                          f"  {q['obfs']}:",
+                          f"    password: {json.dumps(q.get('obfs-password',''))}"]
+            lines += ["socks5:", f"  listen: 127.0.0.1:{port}"]
+            open('/tmp/hy2.yaml', 'w').write("\n".join(lines) + "\n")
+            PYEOF
+              if [ ! -x /tmp/hysteria ]; then
+                curl -fsSL -o /tmp/hysteria \
+                  https://github.com/apernet/hysteria/releases/latest/download/hysteria-linux-amd64
+                chmod +x /tmp/hysteria
+              fi
+              pkill -x hysteria 2>/dev/null || true
+              sleep 1
+              nohup /tmp/hysteria client -c /tmp/hy2.yaml > /tmp/hy2.log 2>&1 &
+              for i in $(seq 1 10); do
+                if curl -fsS -x "socks5h://127.0.0.1:$PORT" --connect-timeout 5 \
+                     https://api.ipify.org -o /tmp/egress_ip.txt 2>/dev/null; then
+                  echo "✅ HY2 代理 OK（$NODE_VAR），出口 IP: $(cat /tmp/egress_ip.txt)"
+                  echo "export KATABUMP_PROXY=socks5://127.0.0.1:$PORT" >> "$BASH_ENV"
+                  exit 0
+                fi
+                sleep 2
+              done
+              echo "⚠️ $NODE_VAR 未连通，日志尾部："; tail -10 /tmp/hy2.log || true
+            done
+            echo "❌ HY2 节点均未连通"; exit 1
+      - run:
+          name: 随机延迟
+          command: sleep $((RANDOM % 60))
+      - run:
+          name: 🚀 Run Renew
+          command: |
+            CHROME_VERSION=$(google-chrome --version 2>/dev/null | grep -oE '[0-9]+' | head -1)
+            export CHROME_VERSION
+            echo "Chrome major: $CHROME_VERSION"
+            python3 renew_katabump.py
+      - store_artifacts:
+          path: .
+          destination: screenshots
+
+workflows:
+  daily-renew:
+    jobs:
+      - renew
+    triggers:
+      - schedule:
+          # 每天 UTC 02:30（北京时间 10:30），同 GitHub 版节奏
+          cron: "30 2 * * *"
+          filters:
+            branches:
+              only: main
