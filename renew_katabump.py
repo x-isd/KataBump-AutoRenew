@@ -132,8 +132,71 @@ class KataBumpRenew:
                 if v is None:
                     raise
 
+    def _solve_turnstile_noptcha(self, context=""):
+        """NoptCHA 打码: 取页面 sitekey -> API 解 token -> 注入 cf-turnstile-response"""
+        import urllib.request, uuid
+        key = os.getenv('NOPTCHA_API_KEY', '')
+        if not key:
+            return False
+        info = self.driver.execute_script("""
+            const el = document.querySelector('.cf-turnstile');
+            return el ? {sitekey: el.dataset.sitekey || el.getAttribute('data-sitekey'),
+                         action: el.dataset.action || null,
+                         cdata: el.dataset.cdata || null,
+                         callback: el.dataset.callback || null} : null;""")
+        if not info or not info.get('sitekey'):
+            logger.warning(f"⚠️ {self.masked} [{context}] 未取到 Turnstile sitekey")
+            return False
+        params = {"website_url": self.driver.current_url, "website_key": info['sitekey']}
+        if info.get('action'):
+            params['action'] = info['action']
+        if info.get('cdata'):
+            params['cdata'] = info['cdata']
+        req = urllib.request.Request(
+            'https://api.noptcha.com/v1/tasks',
+            data=json.dumps({"type": "turnstile", "params": params}).encode(),
+            method='POST',
+            headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json',
+                     'Prefer': 'wait=60', 'Idempotency-Key': str(uuid.uuid4()),
+                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36'})
+        with urllib.request.urlopen(req, timeout=100) as r:
+            task = json.loads(r.read())
+        deadline = time.time() + 120
+        while task.get('status') == 'processing' and time.time() < deadline:
+            sleep_ms(2000)
+            req = urllib.request.Request(
+                f"https://api.noptcha.com/v1/tasks/{task['id']}?wait=60",
+                headers={'Authorization': f'Bearer {key}',
+                         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36'})
+            with urllib.request.urlopen(req, timeout=100) as r:
+                task = json.loads(r.read())
+        token = ((task.get('solution') or {}).get('token') or '')
+        if task.get('status') != 'solved' or len(token) < 20:
+            logger.warning(f"⚠️ {self.masked} [{context}] NoptCHA 未解出: {task.get('status')} {task.get('error')}")
+            return False
+        self.driver.execute_script("""
+            const token = arguments[0], cb = arguments[1];
+            document.querySelectorAll("input[name='cf-turnstile-response']").forEach(i => {
+                i.value = token;
+                i.dispatchEvent(new Event('input', {bubbles: true}));
+                i.dispatchEvent(new Event('change', {bubbles: true}));
+            });
+            if (cb && typeof window[cb] === 'function') window[cb](token);
+        """, token, info.get('callback'))
+        logger.info(f"✅ {self.masked} [{context}] NoptCHA token 已注入")
+        sleep_ms(1500 + random.random() * 1000)
+        return True
+
     def _handle_turnstile(self, context=""):
-        """Cloudflare Turnstile — ActionChains 偏移点击"""
+        """Cloudflare Turnstile — 有 NOPTCHA_API_KEY 先打码, 否则 ActionChains 偏移点击"""
+        if os.getenv('NOPTCHA_API_KEY'):
+            try:
+                WebDriverWait(self.driver, 15).until(
+                    EC.presence_of_element_located((By.CLASS_NAME, "cf-turnstile")))
+                if self._solve_turnstile_noptcha(context):
+                    return True
+            except Exception as e:
+                logger.warning(f"⚠️ {self.masked} [{context}] NoptCHA 路径失败, 回退点击: {e}")
         try:
             container = WebDriverWait(self.driver, 15).until(
                 EC.presence_of_element_located((By.CLASS_NAME, "cf-turnstile")))
