@@ -71,7 +71,6 @@ jobs:
             export CHROME_VERSION
             echo "Chrome major: $CHROME_VERSION"
             export TMPDIR="$(mktemp -d)"
-            pkill -f chrome || true
             python3 renew_katabump.py
       - store_artifacts:
           path: .
