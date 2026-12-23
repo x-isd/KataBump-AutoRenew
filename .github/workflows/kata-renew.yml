@@ -1,487 +1,82 @@
-import tempfile
-#!/usr/bin/env python3
-"""
-KataBump 自动续期脚本 (基于 undetected-chromedriver)
+name: KataBump Auto Renew (VLESS)
 
-参考: peiqzh/Auto-Renew-Katabump + liveqte/Auto-Renew-Katabump
-核心: uc 绕过 Turnstile + Xvfb 有头模式 + Altcha 弹窗验证
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "30 2 * * *"
 
-流程:
-1. uc.Chrome (HEADLESS=false + Xvfb) → 不被 Turnstile 检测
-2. 填表 + ActionChains 偏移点击 Turnstile
-3. 点击 See → 检查到期日 → Renew → Altcha checkbox → 提交
-4. TG 通知结果
-"""
+jobs:
+  renew:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      ACCOUNTS: ${{ secrets.ACCOUNTS }}
+      TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+      TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+      VLESS_URL: ${{ secrets.VLESS_URL }}
+      NOPTCHA_API_KEY: ${{ secrets.NOPTCHA_API_KEY }}
+      HEADLESS: "false"
+      DISPLAY: ":99"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
-import os, sys, time, logging, random, re, json, subprocess
-from datetime import datetime, timezone, timedelta
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
 
-import requests
-import undetected_chromedriver as uc
-from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
-from selenium.webdriver.chrome.options import Options
-from selenium.webdriver.common.action_chains import ActionChains
-from selenium.common.exceptions import TimeoutException, WebDriverException
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb
 
-# ===================== 配置 =====================
-HEADLESS = os.getenv('HEADLESS', 'false').lower() == 'true'
-ACCOUNTS_ENV = os.getenv('ACCOUNTS', os.getenv('USERS_JSON', ''))
-PROXY_SERVER = os.getenv('KATABUMP_PROXY', '') or os.getenv('HTTP_PROXY', '')
-TG_BOT_TOKEN = os.getenv('TG_BOT_TOKEN', os.getenv('BOT_TOKEN', ''))
-TG_CHAT_ID = os.getenv('TG_CHAT_ID', os.getenv('CHAT_ID', ''))
+      - name: Start Xvfb
+        run: Xvfb :99 -ac &
+        shell: bash
 
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
-logger = logging.getLogger(__name__)
+      - name: Start VLESS proxy via sing-box
+        run: |
+          if [ -z "$VLESS_URL" ]; then
+            echo "VLESS_URL secret not set"
+            exit 1
+          fi
+          PORT=51081
+          echo "aW1wb3J0IGpzb24sIG9zLCBzeXMKZnJvbSB1cmxsaWIucGFyc2UgaW1wb3J0IHVybHBhcnNlLCBwYXJzZV9xcywgdW5xdW90ZQoKdXJsID0gb3MuZW52aXJvblsnVkxFU1NfVVJMJ10uc3RyaXAoKQpwb3J0ID0gaW50KHN5cy5hcmd2WzFdKSBpZiBsZW4oc3lzLmFyZ3YpID4gMSBlbHNlIDUxMDgxCnAgPSB1cmxwYXJzZSh1cmwpCnEgPSB7azogdlswXSBmb3IgaywgdiBpbiBwYXJzZV9xcyhwLnF1ZXJ5KS5pdGVtcygpfQpvdXQgPSB7CiAgICAndHlwZSc6ICd2bGVzcycsCiAgICAndGFnJzogJ3ZsZXNzLW91dCcsCiAgICAnc2VydmVyJzogcC5ob3N0bmFtZSwKICAgICdzZXJ2ZXJfcG9ydCc6IHAucG9ydCBvciA0NDMsCiAgICAndXVpZCc6IHVucXVvdGUocC51c2VybmFtZSBvciAnJyksCn0KaWYgcS5nZXQoJ2Zsb3cnKToKICAgIG91dFsnZmxvdyddID0gcVsnZmxvdyddCm5ldCA9IHEuZ2V0KCd0eXBlJywgJ3RjcCcpCmlmIG5ldCA9PSAnd3MnOgogICAgb3V0Wyd0cmFuc3BvcnQnXSA9IHsndHlwZSc6ICd3cycsICdwYXRoJzogcS5nZXQoJ3BhdGgnLCAnLycpLAogICAgICAgICAgICAgICAgICAgICAgICAnaGVhZGVycyc6IHsnSG9zdCc6IHEuZ2V0KCdob3N0JywgcC5ob3N0bmFtZSl9fQplbGlmIG5ldCA9PSAnZ3JwYyc6CiAgICBvdXRbJ3RyYW5zcG9ydCddID0geyd0eXBlJzogJ2dycGMnLCAnc2VydmljZV9uYW1lJzogcS5nZXQoJ3NlcnZpY2VOYW1lJywgJycpfQpzZWMgPSBxLmdldCgnc2VjdXJpdHknLCAnbm9uZScpCmlmIHNlYyBpbiAoJ3RscycsICdyZWFsaXR5Jyk6CiAgICB0bHMgPSB7J2VuYWJsZWQnOiBUcnVlLCAnc2VydmVyX25hbWUnOiBxLmdldCgnc25pJywgcC5ob3N0bmFtZSl9CiAgICBpZiBxLmdldCgnZnAnKToKICAgICAgICB0bHNbJ3V0bHMnXSA9IHsnZW5hYmxlZCc6IFRydWUsICdmaW5nZXJwcmludCc6IHFbJ2ZwJ119CiAgICBpZiBzZWMgPT0gJ3JlYWxpdHknOgogICAgICAgIHRsc1sncmVhbGl0eSddID0geydlbmFibGVkJzogVHJ1ZSwgJ3B1YmxpY19rZXknOiBxLmdldCgncGJrJywgJycpLAogICAgICAgICAgICAgICAgICAgICAgICAgICdzaG9ydF9pZCc6IHEuZ2V0KCdzaWQnLCAnJyl9CiAgICBpZiBxLmdldCgnYWxwbicpOgogICAgICAgIHRsc1snYWxwbiddID0gcVsnYWxwbiddLnNwbGl0KCcsJykKICAgIG91dFsndGxzJ10gPSB0bHMKY2ZnID0gewogICAgJ2xvZyc6IHsnbGV2ZWwnOiAnd2Fybid9LAogICAgJ2luYm91bmRzJzogW3sndHlwZSc6ICdzb2NrcycsICd0YWcnOiAnc29ja3MtaW4nLCAnbGlzdGVuJzogJzEyNy4wLjAuMScsICdsaXN0ZW5fcG9ydCc6IHBvcnR9XSwKICAgICdvdXRib3VuZHMnOiBbb3V0XSwKICAgICdyb3V0ZSc6IHsnZmluYWwnOiAndmxlc3Mtb3V0J30sCn0KanNvbi5kdW1wKGNmZywgb3BlbignL3RtcC9zaW5nYm94Lmpzb24nLCAndycpKQpwcmludCgndmxlc3Mgb3V0Ym91bmQgcmVhZHk6JywgcC5ob3N0bmFtZSwgcC5wb3J0LCBzZWMsIG5ldCkK" | base64 -d > /tmp/parse_vless.py
+          python3 /tmp/parse_vless.py "$PORT"
+          URL=$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest | grep browser_download_url | grep linux-amd64.tar.gz | head -1 | cut -d'"' -f4)
+          curl -fsSL "$URL" -o /tmp/sing-box.tar.gz
+          tar xzf /tmp/sing-box.tar.gz -C /tmp
+          SB=$(find /tmp -maxdepth 2 -name sing-box -type f | head -1)
+          "$SB" check -c /tmp/singbox.json
+          nohup "$SB" run -c /tmp/singbox.json > /tmp/singbox.log 2>&1 &
+          for i in $(seq 1 15); do
+            if curl -fsS -x "socks5h://127.0.0.1:$PORT" --connect-timeout 5 https://api.ipify.org -o /tmp/egress_ip.txt 2>/dev/null; then
+              echo "VLESS proxy OK, egress IP: $(cat /tmp/egress_ip.txt)"
+              echo "KATABUMP_PROXY=socks5://127.0.0.1:$PORT" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "VLESS proxy unreachable, log tail:"; tail -20 /tmp/singbox.log || true
+          exit 1
 
-# ===================== 工具 =====================
-def rand_int(a, b): return random.randint(a, b)
-def sleep_ms(ms): time.sleep(ms / 1000)
-def human_delay(): sleep_ms(7000 + random.random() * 5000)
+      - name: Random delay
+        run: sleep $((RANDOM % 60))
 
-def human_type(driver, selector, text):
-    try:
-        el = WebDriverWait(driver, 15).until(
-            EC.visibility_of_element_located((By.CSS_SELECTOR, selector)))
-        el.clear()
-        for ch in text:
-            el.send_keys(ch)
-            sleep_ms(rand_int(50, 150))
-        return True
-    except Exception as e:
-        logger.warning(f"打字失败: {e}")
-        return False
+      - name: Run Renew
+        run: |
+          CHROME_VERSION=$(google-chrome --version 2>/dev/null | grep -oE '[0-9]+' | head -1)
+          export CHROME_VERSION
+          echo "Chrome major: $CHROME_VERSION"
+          export TMPDIR="$(mktemp -d)"
+          python3 renew_katabump.py
 
-def mask_email(email):
-    try:
-        if '@' in email:
-            p, d = email.split('@', 1)
-            return f"{p[0]}***@{d}" if len(p) > 2 else f"{p}***@{d}"
-        return f"{email[0]}***"
-    except:
-        return "User"
-
-# ===================== TG 通知 =====================
-def send_tg(text, photo_path=None):
-    if not TG_BOT_TOKEN or not TG_CHAT_ID:
-        return
-    tz = timezone(timedelta(hours=8))
-    ts = datetime.now(tz).strftime("%Y-%m-%d %H:%M:%S")
-    full = f"🔄 KataBump 续期通知\n\n时间: {ts}\n\n{text}"
-    try:
-        if photo_path and os.path.exists(photo_path):
-            requests.post(
-                f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendPhoto",
-                data={"chat_id": TG_CHAT_ID, "caption": full},
-                files={'photo': open(photo_path, 'rb')}, timeout=20)
-        else:
-            requests.post(
-                f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
-                data={"chat_id": TG_CHAT_ID, "text": full}, timeout=10)
-    except Exception as e:
-        logger.warning(f"TG 发送失败: {e}")
-
-# ===================== 核心 =====================
-class KataBumpRenew:
-    def __init__(self, user, password):
-        self.user = user
-        self.password = password
-        self.masked = mask_email(user)
-        self.driver = None
-        self.screenshot_path = None
-
-    def setup_driver(self):
-        """每次调用都创建新的 Options (uc 不允许重用)"""
-        opts = Options()
-        if HEADLESS:
-            opts.add_argument('--headless')
-        opts.add_argument('--no-sandbox')
-        opts.add_argument('--disable-dev-shm-usage')
-        opts.add_argument('--disable-blink-features=AutomationControlled')
-        opts.add_argument('--remote-debugging-port=9222')
-        if PROXY_SERVER:
-            opts.add_argument(f'--proxy-server={PROXY_SERVER}')
-
-        v_env = os.getenv('CHROME_VERSION', '')
-        v_main = int(v_env) if v_env.isdigit() else None
-        logger.info(f"🛠️ 驱动初始化 - 版本: {v_main or '自动'}")
-
-        for v in [v_main, None]:
-            try:
-                self.driver = uc.Chrome(options=opts, headless=HEADLESS,
-                                        version_main=v, use_subprocess=True,
-                                        user_data_dir=tempfile.mkdtemp(prefix='uc-profile-'))
-                self.driver.set_window_size(1280, 720)
-                return
-            except Exception as e:
-                if self.driver:
-                    try: self.driver.quit()
-                    except: pass
-                    self.driver = None
-                # uc 不允许重用 Options，重试时创建新的
-                opts = Options()
-                if HEADLESS:
-                    opts.add_argument('--headless')
-                opts.add_argument('--no-sandbox')
-                opts.add_argument('--disable-dev-shm-usage')
-                opts.add_argument('--disable-blink-features=AutomationControlled')
-                opts.add_argument('--remote-debugging-port=9222')
-                if PROXY_SERVER:
-                    opts.add_argument(f'--proxy-server={PROXY_SERVER}')
-                if v is None:
-                    raise
-
-    def _solve_turnstile_noptcha(self, context=""):
-        """NoptCHA 打码: 取页面 sitekey -> API 解 token -> 注入 cf-turnstile-response"""
-        import urllib.request, uuid
-        key = os.getenv('NOPTCHA_API_KEY', '')
-        if not key:
-            return False
-        info = self.driver.execute_script("""
-            const el = document.querySelector('.cf-turnstile');
-            return el ? {sitekey: el.dataset.sitekey || el.getAttribute('data-sitekey'),
-                         action: el.dataset.action || null,
-                         cdata: el.dataset.cdata || null,
-                         callback: el.dataset.callback || null} : null;""")
-        if not info or not info.get('sitekey'):
-            logger.warning(f"⚠️ {self.masked} [{context}] 未取到 Turnstile sitekey")
-            return False
-        params = {"website_url": self.driver.current_url, "website_key": info['sitekey']}
-        if info.get('action'):
-            params['action'] = info['action']
-        if info.get('cdata'):
-            params['cdata'] = info['cdata']
-        req = urllib.request.Request(
-            'https://api.noptcha.com/v1/tasks',
-            data=json.dumps({"type": "turnstile", "params": params}).encode(),
-            method='POST',
-            headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json',
-                     'Prefer': 'wait=60', 'Idempotency-Key': str(uuid.uuid4()),
-                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36'})
-        with urllib.request.urlopen(req, timeout=100) as r:
-            task = json.loads(r.read())
-        deadline = time.time() + 120
-        while task.get('status') == 'processing' and time.time() < deadline:
-            sleep_ms(2000)
-            req = urllib.request.Request(
-                f"https://api.noptcha.com/v1/tasks/{task['id']}?wait=60",
-                headers={'Authorization': f'Bearer {key}',
-                         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36'})
-            with urllib.request.urlopen(req, timeout=100) as r:
-                task = json.loads(r.read())
-        token = ((task.get('solution') or {}).get('token') or '')
-        if task.get('status') != 'solved' or len(token) < 20:
-            logger.warning(f"⚠️ {self.masked} [{context}] NoptCHA 未解出: {task.get('status')} {task.get('error')}")
-            return False
-        self.driver.execute_script("""
-            const token = arguments[0], cb = arguments[1];
-            document.querySelectorAll("input[name='cf-turnstile-response']").forEach(i => {
-                i.value = token;
-                i.dispatchEvent(new Event('input', {bubbles: true}));
-                i.dispatchEvent(new Event('change', {bubbles: true}));
-            });
-            if (cb && typeof window[cb] === 'function') window[cb](token);
-        """, token, info.get('callback'))
-        logger.info(f"✅ {self.masked} [{context}] NoptCHA token 已注入")
-        sleep_ms(1500 + random.random() * 1000)
-        return True
-
-    def _handle_turnstile(self, context=""):
-        """Cloudflare Turnstile — 有 NOPTCHA_API_KEY 先打码, 否则 ActionChains 偏移点击"""
-        if os.getenv('NOPTCHA_API_KEY'):
-            try:
-                WebDriverWait(self.driver, 15).until(
-                    EC.presence_of_element_located((By.CLASS_NAME, "cf-turnstile")))
-                if self._solve_turnstile_noptcha(context):
-                    return True
-            except Exception as e:
-                logger.warning(f"⚠️ {self.masked} [{context}] NoptCHA 路径失败, 回退点击: {e}")
-        try:
-            container = WebDriverWait(self.driver, 15).until(
-                EC.presence_of_element_located((By.CLASS_NAME, "cf-turnstile")))
-            size = container.size
-            base_x = -(size['width'] / 2) + (size['width'] * 0.12)
-            rand_x = base_x + random.uniform(-5, 5)
-            rand_y = random.uniform(-5, 5)
-
-            actions = ActionChains(self.driver)
-            actions.move_to_element(container)
-            actions.pause(random.uniform(0.5, 0.8))
-            actions.move_to_element_with_offset(container, rand_x, rand_y)
-            actions.click_and_hold()
-            actions.pause(random.uniform(0.1, 0.25))
-            actions.release()
-            actions.perform()
-            logger.info(f"🖱️ {self.masked} [{context}] Turnstile 偏移点击")
-
-            # 轮询 token
-            for _ in range(15):
-                token = self.driver.execute_script(
-                    'return document.querySelector("input[name=\'cf-turnstile-response\']").value;')
-                if token and len(token) > 20:
-                    logger.info(f"✅ {self.masked} [{context}] Turnstile 通过!")
-                    sleep_ms(1500 + random.random() * 1000)
-                    return True
-                sleep_ms(1000)
-            logger.warning(f"⚠️ {self.masked} [{context}] Turnstile 超时")
-            return False
-        except Exception as e:
-            logger.error(f"❌ {self.masked} [{context}] Turnstile 失败: {e}")
-            return False
-
-    def _handle_altcha(self):
-        """续期弹窗的 Altcha 验证 — checkbox click"""
-        try:
-            checkbox = WebDriverWait(self.driver, 10).until(
-                EC.element_to_be_clickable(
-                    (By.XPATH, "//div[@class='altcha']//input[@type='checkbox' and @required]")))
-            logger.info(f"✅ {self.masked} 找到 Altcha 复选框")
-            checkbox.click()
-            sleep_ms(8000 + random.random() * 2000)
-        except TimeoutException:
-            logger.warning("⚠️ 未找到 Altcha 复选框 (可能不需要)")
-
-    def process(self):
-        """主续期流程"""
-        logger.info(f"🚀 登录: {self.masked}")
-        self.driver.get("https://dashboard.katabump.com/auth/login")
-        sleep_ms(5000 + random.random() * 2000)
-
-        # 填表
-        logger.info(f"📝 {self.masked} 填写邮箱...")
-        if not human_type(self.driver, "input#email", self.user):
-            raise Exception("未找到邮箱输入框")
-        sleep_ms(2000 + random.random() * 1000)
-
-        logger.info(f"🔒 {self.masked} 填写密码...")
-        if not human_type(self.driver, "input#password", self.password):
-            raise Exception("未找到密码输入框")
-        sleep_ms(2000 + random.random() * 1000)
-
-        # Turnstile（超时就别提交必挂的登录，直接进重试）
-        if not self._handle_turnstile("Login"):
-            raise Exception("Turnstile 验证超时")
-
-        # 登录
-        logger.info(f"📤 {self.masked} 提交登录...")
-        self.driver.find_element(By.CSS_SELECTOR, 'button[type="submit"]').click()
-        human_delay()
-
-        # 检查是否还在登录页
-        if "login" in self.driver.current_url:
-            raise Exception("登录失败 — 仍在登录页")
-
-        # 进入服务器详情
-        logger.info(f"🎯 {self.masked} 进入服务器页...")
-        manage_btn = WebDriverWait(self.driver, 30).until(
-            EC.element_to_be_clickable((By.XPATH, "//a[contains(text(), 'See')]")))
-        self.driver.execute_script("arguments[0].scrollIntoView({block:'center'});", manage_btn)
-        sleep_ms(1000 + random.random() * 1000)
-        self.driver.execute_script("arguments[0].click();", manage_btn)
-        human_delay()
-
-        # 检查到期日
-        logger.info(f"📅 {self.masked} 检查到期日...")
-        try:
-            expiry_el = WebDriverWait(self.driver, 15).until(
-                EC.presence_of_element_located(
-                    (By.XPATH, "//div[contains(text(), 'Expiry')]/following-sibling::div")))
-            expiry_text = expiry_el.text.strip()
-            logger.info(f"⌛ {self.masked} 到期: {expiry_text}")
-
-            tz_hkt = timezone(timedelta(hours=8))
-            today = datetime.now(tz_hkt).date()
-            expiry_date = None
-            for fmt in ["%Y-%m-%d", "%Y/%m/%d", "%d-%m-%Y", "%d/%m/%Y"]:
-                try:
-                    expiry_date = datetime.strptime(expiry_text, fmt).date()
-                    break
-                except ValueError:
-                    continue
-
-            if expiry_date:
-                days_diff = (expiry_date - today).days
-                if days_diff > 1:
-                    notice = f"⏰ {self.masked}\n📅 未到续期日: {expiry_text}\n🔄 剩余 {days_diff} 天"
-                    logger.info(f"ℹ️ {notice}")
-                    return True, notice
-                elif days_diff < 0:
-                    notice = f"⚠️ {self.masked}\n📅 已过期 {abs(days_diff)} 天: {expiry_text}\n⚠️ 可能已被删除!"
-                    logger.warning(notice)
-                    return False, notice
-        except Exception as e:
-            logger.warning(f"⚠️ 日期检查异常: {e}，继续续期")
-
-        # 点击 Renew
-        logger.info(f"🔄 {self.masked} 续期流程...")
-        try:
-            renew_btn = WebDriverWait(self.driver, 15).until(
-                EC.element_to_be_clickable((By.XPATH, "//button[contains(text(), 'Renew')]")))
-            self.driver.execute_script("arguments[0].scrollIntoView({block:'center'});", renew_btn)
-            self.driver.execute_script("arguments[0].click();", renew_btn)
-            logger.info(f"📑 {self.masked} 打开 Renew 弹窗")
-        except Exception as e:
-            raise Exception(f"无法打开 Renew 弹窗: {e}")
-
-        sleep_ms(2000 + random.random() * 1000)
-
-        # Altcha
-        self._handle_altcha()
-
-        # 最终 Renew
-        try:
-            confirm = WebDriverWait(self.driver, 10).until(
-                EC.element_to_be_clickable(
-                    (By.XPATH, "//div[@id='renew-modal']//button[@type='submit' and contains(text(), 'Renew')]")))
-            self.driver.execute_script("arguments[0].click();", confirm)
-        except Exception as e:
-            raise Exception(f"弹窗提交失败: {e}")
-
-        sleep_ms(7000 + random.random() * 2000)
-
-        # 结果核验
-        try:
-            alerts = self.driver.find_elements(By.CSS_SELECTOR, ".alert-danger")
-            if alerts and alerts[0].is_displayed():
-                msg = alerts[0].text.strip().replace('×', '')
-                return False, f"⚠️ {self.masked}\n续期失败: {msg}"
-
-            final_el = self.driver.find_element(
-                By.XPATH, "//div[contains(text(), 'Expiry')]/following-sibling::div")
-            final = final_el.text.strip()
-            logger.info(f"✅ {self.masked} 续期后到期: {final}")
-            if final and final != expiry_text:
-                return True, f"✅ {self.masked}\n🎉 续期成功!\n📅 新到期: {final}"
-            else:
-                return False, f"⚠️ {self.masked}\n时间未更新 ({final})"
-        except Exception as e:
-            return False, f"❌ {self.masked}\n验证结果异常: {e}"
-
-    def run(self):
-        max_retries = 3
-        last_error = ""
-        for attempt in range(max_retries):
-            try:
-                if not self.driver:
-                    self.setup_driver()
-                if attempt > 0:
-                    logger.info(f"🔄 {self.masked} 第 {attempt+1} 次尝试...")
-                    # 关闭旧 driver，重新创建
-                    try: self.driver.quit()
-                    except: pass
-                    self.driver = None
-                    self.setup_driver()
-                    self.driver.get("https://dashboard.katabump.com/auth/login")
-                    sleep_ms(5000 + random.random() * 3000)
-                success, msg = self.process()
-                if success:
-                    return True, msg
-                last_error = msg
-                if "续期失败" in msg or "已过期" in msg:
-                    break
-            except Exception as e:
-                last_error = str(e)[:80]
-                logger.error(f"❌ {self.masked} 第 {attempt+1} 次: {e}")
-                if self.driver:
-                    # 先截图留现场再关 driver（旧版关完才截，截图永远生成不了）
-                    try:
-                        self.screenshot_path = f"error-{self.user.split('@')[0]}.png"
-                        self.driver.save_screenshot(self.screenshot_path)
-                    except: pass
-                    try: self.driver.quit()
-                    except: pass
-                    self.driver = None
-                if attempt < max_retries - 1:
-                    sleep_ms(5000 + random.random() * 5000)
-
-        self.screenshot_path = f"error-{self.user.split('@')[0]}.png"
-        if self.driver:
-            self.driver.save_screenshot(self.screenshot_path)
-        return False, f"❌ {self.masked}\n{max_retries} 次尝试均失败\n{last_error}"
-
-
-# ===================== 多账号 =====================
-def load_accounts():
-    """解析账号: 格式 user:pass,user:pass 或 JSON"""
-    accounts = []
-    if not ACCOUNTS_ENV:
-        return accounts
-
-    # 尝试 JSON 格式
-    try:
-        users = json.loads(ACCOUNTS_ENV)
-        if isinstance(users, list):
-            for u in users:
-                accounts.append({
-                    'user': u.get('email', u.get('username', u.get('user', ''))),
-                    'pass': u.get('password', u.get('pass', ''))
-                })
-            return accounts
-    except:
-        pass
-
-    # user:pass,user:pass 格式
-    for a in re.split(r'[,;\n]', ACCOUNTS_ENV):
-        a = a.strip()
-        if ':' in a:
-            u, p = a.split(':', 1)
-            accounts.append({'user': u.strip(), 'pass': p.strip()})
-
-    return accounts
-
-
-def main():
-    logger.info("=" * 50)
-    logger.info("🚀 KataBump 自动续期启动！")
-    logger.info("=" * 50)
-
-    accounts = load_accounts()
-    if not accounts:
-        logger.error("❌ 未配置账号")
-        send_tg("❌ KataBump 续期失败\n未配置账号")
-        sys.exit(1)
-
-    if PROXY_SERVER:
-        # 只报 scheme://host:port，不打账密
-        from urllib.parse import urlparse
-        _p = urlparse(PROXY_SERVER if '://' in PROXY_SERVER else f'http://{PROXY_SERVER}')
-        logger.info(f"🔌 代理模式: {_p.scheme}://{_p.hostname}:{_p.port}")
-    else:
-        logger.info("🔌 代理模式: 直连（未配置代理）")
-
-    logger.info(f"📋 共 {len(accounts)} 个账号")
-    results = []
-    success_count = 0
-
-    for i, acc in enumerate(accounts):
-        logger.info(f"\n{'='*30}\n📋 第 {i+1}/{len(accounts)} 个账号")
-        bot = KataBumpRenew(acc['user'], acc['pass'])
-        success, msg = bot.run()
-        results.append({'msg': msg, 'ok': success})
-        if success:
-            success_count += 1
-
-        if bot.driver:
-            try:
-                bot.driver.quit()
-            except:
-                pass
-            bot.driver = None
-
-        if i < len(accounts) - 1:
-            wait = 10000 + random.random() * 5000
-            logger.info(f"⏳ 等待 {wait/1000:.0f}s...")
-            sleep_ms(wait)
-
-    # 汇总
-    summary = f"📊 续期汇总: {success_count}/{len(accounts)} 成功\n\n"
-    summary += "\n\n".join([r['msg'] for r in results])
-    logger.info(summary)
-    send_tg(summary)
-
-    sys.exit(0 if success_count == len(accounts) else 1)
-
-
-if __name__ == "__main__":
-    main()
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: "*.png"
+          if-no-files-found: ignore
