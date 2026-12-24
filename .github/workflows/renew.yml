@@ -74,9 +74,9 @@ jobs:
           grep -iE "urltest|selected|node-|ERROR" singbox.log | tail -8 || true
         else
           echo ""
-          if python3 -c "import json; pool=json.load(open('pool.json')); exit(0 if any(n.get('server') and n.get('port') for n in pool) else 1)" 2>/dev/null; then
-            echo "⚠️ Initial proxy probe failed, but pool.json contains backup nodes."
-            echo "   Proceeding to app.py which will rotate through and pin pool nodes..."
+          if [ -n "$PROXY_URLS" ] || python3 -c "import json; pool=json.load(open('pool.json')); exit(0 if any(n.get('server') and n.get('port') for n in pool) else 1)" 2>/dev/null; then
+            echo "⚠️ Initial proxy probe failed, but backup nodes exist (PROXY_URLS/pool)."
+            echo "   Proceeding to app.py which will rotate through and pin nodes..."
           else
             echo "❌ proxy connect FAILED — dialer/chain unreachable from this runner"
             echo "   The sing-box process is alive but PROXY_URL (and PROXY_CHAIN_URL if set) did not egress."
